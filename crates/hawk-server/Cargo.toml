@@ -1,0 +1,28 @@
+[package]
+name = "hawk-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenAI/Hermes Agent compatible HTTP/SSE server and hawk-llm CLI binary"
+
+[[bin]]
+name = "hawk-llm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+hawk-gguf.workspace = true
+hawk-backend.workspace = true
+hawk-model.workspace = true
+hawk-tokenizer.workspace = true

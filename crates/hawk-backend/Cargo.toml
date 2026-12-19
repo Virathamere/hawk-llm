@@ -1,0 +1,20 @@
+[package]
+name = "hawk-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hardware compute backends (Zen 4 AVX-512, Radeon 780M Vulkan RDNA 3, optional ROCm/HIP WMMA) and Hawk-UMA 64GB/16GB memory planner"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+rayon.workspace = true
+ash.workspace = true
+naga.workspace = true
+libloading.workspace = true
+sysinfo.workspace = true
+tracing.workspace = true
+hawk-gguf.workspace = true

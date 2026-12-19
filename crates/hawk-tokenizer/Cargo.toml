@@ -1,0 +1,13 @@
+[package]
+name = "hawk-tokenizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native GGUF BPE tokenizer, Qwen4/Hermes ChatML template, reasoning_effort, and parallel XML/JSON tool-call parser"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+hawk-gguf.workspace = true

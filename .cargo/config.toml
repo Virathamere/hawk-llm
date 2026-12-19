@@ -1,0 +1,7 @@
+# Hawk-LLM target configuration
+# On AMD Ryzen 7 H 255 (Hawk Point-H, Zen 4) Windows builds, use scripts/build-windows.ps1
+# which passes: RUSTFLAGS="-C target-cpu=znver4 -C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512dq,+avx512vnni,+avx512bf16,+fma"
+
+[alias]
+hawk-bench = "run --release --bin hawk-llm -- bench"
+hawk-test = "test --workspace --release"

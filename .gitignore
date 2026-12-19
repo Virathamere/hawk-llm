@@ -1,0 +1,13 @@
+/target
+Cargo.lock
+*.gguf
+*.bin
+*.spv
+*.hsaco
+*.dll
+*.pdb
+*.exe
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,14 @@
+[package]
+name = "hawk-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Qwen4 MoE (qwen4exp) hybrid inference engine: 4-stream Hyper-Connections, PLE n-gram mmap, 30x Gated DeltaNet, 10x QSA, 256E Top-8 MoE, and MTP drafter"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+half.workspace = true
+tracing.workspace = true
+hawk-gguf.workspace = true
+hawk-backend.workspace = true
