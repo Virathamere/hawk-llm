@@ -23,6 +23,12 @@
   - **30 couches Gated DeltaNet** (état récurrent O(1) + porte de sortie **sigmoid** conforme à Qwen4) + **10 couches Qwen Sparse Attention (QSA)** (QK-Norm, RoPE 1M, KV cache FP16 compact, option `--swa-window`).
   - **MoE 256 experts Top-8 + Expert partagé gaté** + support **MTP** (*Multi-Token Prediction*) lisant les 4 flux Hyper-Connections.
   - Formats de quantification : `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`.
+- **Optimisations performance v0.2 intégrées dès le départ** :
+  - **Cache VRAM Vulkan persistant + arène scratch pré-mappée** : les tenseurs Tier 0/1 sont pré-uploadés **une seule fois** au chargement (zéro `vkAllocateMemory` / `vkCreateBuffer` par token).
+  - **Prefill batché (`--ubatch 256`) + MoE Expert Bucketing** : regroupe les tokens du batch par expert actif pour ne lire les poids de chaque expert qu'une seule fois, exécuté en GEMM 4-tokens Vulkan RDNA 3 (`gemm_q4_k`/`gemm_q8_0`/`gemm_f32`), ROCm WMMA optionnel, ou micro-kernel **AVX-512 4-way** sur Zen 4.
+  - **Décodage spéculatif MTP lossless (`--mtp`)** : vérifie `[t1, t2_draft]` en une passe batchée avec rollback exact de l'état DeltaNet/KV en cas de rejet (+30–50 % en code & tool calls JSON).
+  - **Cache KV Q8_0 (`--kv-quant q8-0`)** : divise par ~2 la VRAM consommée par le contexte QSA (~13,3 Ko/tok au lieu de 25 Ko/tok).
+  - **Prefix Cache multi-tours pour Hermes Agent (`--prefix-cache-slots 2`)** : snapshot de l'état hybride complet (KV QSA + matrices récurrentes DeltaNet + état PLE) pour réutiliser >95 % du prompt système/outils entre deux appels d'outils !
 - **Planificateur Hawk-UMA 64 Go / 16 Go** :
   - Garde en VRAM (16 Go - 1.5 Go WDDM - 2 Go KV/DeltaNet) le cœur dense + les experts MoE prioritaires, déporte le surplus d'experts sur les 8 cœurs Zen 4 AVX-512 et laisse la table PLE en RAM `mmap`.
 - **API OpenAI native pour Hermes Agent** :

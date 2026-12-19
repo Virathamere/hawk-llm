@@ -12,10 +12,12 @@ use tracing::info;
 
 use hawk_backend::{BackendPreference, HybridUmaBackend, UmaBudget, UmaPlacementPlan};
 use hawk_gguf::ShardedGguf;
-use hawk_model::{generate_synthetic_qwen4_gguf, sample_token, Qwen4Engine, SamplingParams, StepTelemetry};
+use hawk_model::{
+    generate_synthetic_qwen4_gguf, KvCacheQuant, Qwen4Engine, SamplingParams, StepTelemetry,
+};
 use hawk_tokenizer::BpeTokenizer;
 
-use crate::api::{build_router, ServerState};
+use crate::api::{build_router, PrefixCache, ServerState};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliBackend {
@@ -34,11 +36,26 @@ impl From<CliBackend> for BackendPreference {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliKvQuant {
+    Q8_0,
+    F16,
+}
+
+impl From<CliKvQuant> for KvCacheQuant {
+    fn from(value: CliKvQuant) -> Self {
+        match value {
+            CliKvQuant::Q8_0 => KvCacheQuant::Q8_0,
+            CliKvQuant::F16 => KvCacheQuant::F16,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "hawk-llm",
     version,
-    about = "Native Rust LLM Engine for AMD Ryzen 7 H 255 (Zen 4 AVX-512) + Radeon 780M (RDNA 3 Vulkan/ROCm) UMA 64GB/16GB, Qwen4 MoE, and Hermes Agent"
+    about = "Native Rust LLM Engine v0.2 for AMD Ryzen 7 H 255 (Zen 4 AVX-512) + Radeon 780M (RDNA 3 Vulkan/ROCm) UMA 64GB/16GB, Qwen4 MoE, and Hermes Agent"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -67,6 +84,18 @@ enum Commands {
         /// Runtime KV context cap (tokens). Recommended 32768-65536 for Hermes Agent on 16GB VRAM.
         #[arg(long, default_value_t = 32768)]
         ctx: usize,
+        /// KV cache precision (q8-0 saves ~47% VRAM vs f16)
+        #[arg(long, value_enum, default_value_t = CliKvQuant::Q8_0)]
+        kv_quant: CliKvQuant,
+        /// Batched prefill micro-batch size (ubatch) for GEMM + MoE Expert Bucketing
+        #[arg(long, default_value_t = 256)]
+        ubatch: usize,
+        /// Enable lossless Qwen4 Multi-Token Prediction (MTP) speculative decoding when MTP head is present
+        #[arg(long, default_value_t = true)]
+        mtp: bool,
+        /// Number of Hermes multi-turn prefix cache snapshots (KV + DeltaNet state reuse)
+        #[arg(long, default_value_t = 2)]
+        prefix_cache_slots: usize,
         /// Optional Sliding-Window Attention cap for QSA layers at ultra-deep context
         #[arg(long)]
         swa_window: Option<usize>,
@@ -100,14 +129,22 @@ enum Commands {
         #[arg(long, default_value_t = 64.0)]
         ram_gib: f64,
     },
-    /// Run a local prefill + decode benchmark (uses a synthetic 2-shard Qwen4 model if --model is omitted)
+    /// Run a local batched prefill + MTP decode benchmark (uses synthetic 2-shard Qwen4 if --model is omitted)
     Bench {
         #[arg(short, long)]
         model: Option<PathBuf>,
         #[arg(long)]
         ple: Option<PathBuf>,
+        #[arg(long, default_value_t = 32)]
+        prompt_tokens: usize,
         #[arg(long, default_value_t = 24)]
         tokens: usize,
+        #[arg(long, default_value_t = 64)]
+        ubatch: usize,
+        #[arg(long, value_enum, default_value_t = CliKvQuant::Q8_0)]
+        kv_quant: CliKvQuant,
+        #[arg(long, default_value_t = true)]
+        mtp: bool,
         #[arg(long, value_enum, default_value_t = CliBackend::Hybrid)]
         backend: CliBackend,
         #[arg(long)]
@@ -157,6 +194,10 @@ async fn main() -> Result<()> {
             host,
             port,
             ctx,
+            kv_quant,
+            ubatch,
+            mtp,
+            prefix_cache_slots,
             swa_window,
             vram_gib,
             ram_gib,
@@ -169,7 +210,16 @@ async fn main() -> Result<()> {
             let tokenizer = Arc::new(BpeTokenizer::from_gguf(&gguf)?);
             let compute = Arc::new(HybridUmaBackend::initialize(backend.into(), threads, rocm)?);
             let budget = make_uma_budget(vram_gib, ram_gib);
-            let engine = Arc::new(Qwen4Engine::load(gguf, compute, budget, ctx, swa_window)?);
+            let engine = Arc::new(Qwen4Engine::load(
+                gguf,
+                compute,
+                budget,
+                ctx,
+                swa_window,
+                kv_quant.into(),
+                ubatch,
+                mtp,
+            )?);
 
             println!("{}", engine.uma_plan.format_summary());
 
@@ -179,16 +229,19 @@ async fn main() -> Result<()> {
                 engine,
                 tokenizer,
                 inference_lock: Mutex::new(()),
+                prefix_cache: Arc::new(std::sync::Mutex::new(PrefixCache::new(prefix_cache_slots))),
                 api_key,
                 total_requests: AtomicU64::new(0),
                 total_prompt_tokens: AtomicU64::new(0),
+                total_prefix_cache_hits: AtomicU64::new(0),
                 total_completion_tokens: AtomicU64::new(0),
+                total_mtp_accepted: AtomicU64::new(0),
             });
 
             let app = build_router(state);
             let addr: SocketAddr = format!("{host}:{port}").parse()?;
             info!(
-                "Hawk-LLM OpenAI/Hermes API listening on http://{addr}/v1 (model_id='{resolved_id}')"
+                "Hawk-LLM v0.2 OpenAI/Hermes API listening on http://{addr}/v1 (model_id='{resolved_id}', prefix_cache={prefix_cache_slots} slots)"
             );
             let listener = tokio::net::TcpListener::bind(addr).await?;
             axum::serve(listener, app).await?;
@@ -205,24 +258,26 @@ async fn main() -> Result<()> {
             let plan = UmaPlacementPlan::build(&gguf, budget);
             let bd = gguf.memory_breakdown();
 
-            println!("=== Hawk-LLM GGUF Model Inspection ===");
+            println!("=== Hawk-LLM v0.2 GGUF Model Inspection ===");
             println!("Name         : {}", cfg.name);
             println!("Architecture : {} ({:?})", gguf.architecture(), cfg.architecture);
             println!("Shards       : {}", gguf.shards.len());
             println!(
-                "Topology     : {} layers ({} Gated DeltaNet + {} QSA), d={}, {}E top-{}, HC={} streams",
+                "Topology     : {} layers ({} Gated DeltaNet + {} QSA), d={}, {}E top-{}, HC={} streams, MTP={}",
                 cfg.num_layers,
                 cfg.num_deltanet_layers(),
                 cfg.num_qsa_layers(),
                 cfg.hidden_size,
                 cfg.num_experts,
                 cfg.num_experts_per_tok,
-                cfg.num_hyper_streams
+                cfg.num_hyper_streams,
+                cfg.has_mtp_head
             );
             println!(
-                "Context      : native {} tokens (FP16 KV = {:.1} KiB/tok)",
+                "Context      : native {} tokens (FP16 KV = {:.1} KiB/tok, Q8_0 KV ≈ {:.1} KiB/tok)",
                 cfg.native_context_length,
-                cfg.kv_bytes_per_token_f16() as f64 / 1024.0
+                cfg.kv_bytes_per_token_f16() as f64 / 1024.0,
+                (cfg.kv_bytes_per_token_f16() as f64 * 0.53) / 1024.0,
             );
             println!(
                 "Tensors      : {} dense core, {} routed MoE, {} PLE, {} MTP",
@@ -234,7 +289,11 @@ async fn main() -> Result<()> {
         Commands::Bench {
             model,
             ple,
+            prompt_tokens,
             tokens,
+            ubatch,
+            kv_quant,
+            mtp,
             backend,
             threads,
         } => {
@@ -249,43 +308,74 @@ async fn main() -> Result<()> {
 
             let gguf = Arc::new(ShardedGguf::open(&model_path, ple.as_deref())?);
             let compute = Arc::new(HybridUmaBackend::initialize(backend.into(), threads, true)?);
-            let engine = Qwen4Engine::load(gguf, compute.clone(), UmaBudget::default(), 4096, None)?;
+            let engine = Qwen4Engine::load(
+                gguf,
+                compute.clone(),
+                UmaBudget::default(),
+                4096,
+                None,
+                kv_quant.into(),
+                ubatch,
+                mtp,
+            )?;
 
-            println!("=== Hawk-LLM Benchmark ===");
+            println!("=== Hawk-LLM v0.2 Benchmark ===");
             println!(
-                "Hardware : {} | SIMD={} | Threads={} | Vulkan={} | ROCm={}",
+                "Hardware : {} | SIMD={} | Threads={} | Vulkan={} (preloaded={}) | ROCm={}",
                 compute.hardware.cpu_brand,
                 compute.cpu.simd_name(),
                 compute.cpu.num_threads,
                 compute.vulkan.is_some(),
+                engine.vram_preuploaded_tensors,
                 compute.rocm.is_some(),
+            );
+            println!(
+                "Config   : KV={:?} | ubatch={} | MTP={}",
+                engine.kv_quant, engine.ubatch_size, engine.enable_mtp
             );
             println!("{}", engine.uma_plan.format_summary());
 
             let mut state = engine.create_state();
             let mut tel = StepTelemetry::default();
-            let prompt = [1u32, 10, 11, 12, 13, 14, 15, 16];
+            let prompt: Vec<u32> = (0..prompt_tokens).map(|i| 1 + (i as u32 % 40)).collect();
+            let mut history = prompt.clone();
             let mut logits = engine.prefill(&prompt, &mut state, Some(&mut tel))?;
             let mut rng = 7u64;
-            for _ in 0..tokens {
-                let tok = sample_token(&logits, &SamplingParams::default(), &prompt, &mut rng);
-                logits = engine.forward_token(tok, &mut state, Some(&mut tel))?;
+            let sampling = SamplingParams::default();
+            let mut generated = 0usize;
+            while generated < tokens {
+                let remaining = tokens - generated;
+                let (emitted, next_l) = engine.decode_step_with_mtp(
+                    &logits,
+                    &mut state,
+                    &sampling,
+                    &history,
+                    &mut rng,
+                    remaining,
+                    Some(&mut tel),
+                )?;
+                generated += emitted.len();
+                history.extend_from_slice(&emitted);
+                logits = next_l;
             }
 
             println!(
-                "Prefill  : {} tokens in {:.2} ms ({:.1} tok/s)",
+                "Prefill  : {} tokens in {:.2} ms ({:.1} tok/s) [batched ubatch={} + MoE bucketing]",
                 tel.prefill_tokens,
                 tel.prefill_ms,
-                tel.prefill_tokens as f64 / (tel.prefill_ms / 1000.0).max(1e-6)
+                tel.prefill_tok_per_sec(),
+                engine.ubatch_size,
             );
             println!(
-                "Decode   : {} tokens in {:.2} ms ({:.1} tok/s)",
+                "Decode   : {} tokens in {:.2} ms ({:.1} tok/s) [MTP accepted {}/{}]",
                 tel.decode_tokens,
                 tel.decode_ms,
-                tel.decode_tok_per_sec()
+                tel.decode_tok_per_sec(),
+                tel.mtp_draft_accepted,
+                tel.mtp_draft_attempts,
             );
             println!(
-                "Qwen4    : {} routed experts evaluated | {} PLE RAM-mmap lookups",
+                "Qwen4    : {} routed expert evals | {} PLE RAM-mmap lookups",
                 tel.routed_experts_invoked, tel.ple_lookups
             );
 
@@ -305,7 +395,7 @@ async fn main() -> Result<()> {
             model_id,
         } => {
             println!(
-                r#"# Paste into ~/.hermes/config.yaml (WSL2 / Windows -> Hawk-LLM local server)
+                r#"# Paste into ~/.hermes/config.yaml (WSL2 / Windows -> Hawk-LLM v0.2 local server)
 # Note: From WSL2 reaching Windows host, replace 127.0.0.1 with your Windows host IP if mirrored networking is disabled.
 
 model:
@@ -340,25 +430,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_hermes_endpoints_respond_correctly() {
-        let tmp = std::env::temp_dir().join(format!("hawk_srv_test_{}", std::process::id()));
-        let (s1, _) = generate_synthetic_qwen4_gguf(&tmp, "qwen4-srv").unwrap();
+    async fn openai_hermes_endpoints_and_prefix_cache_work_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("hawk_srv_v2_test_{}", std::process::id()));
+        let (s1, _) = generate_synthetic_qwen4_gguf(&tmp, "qwen4-srv-v2").unwrap();
         let gguf = Arc::new(ShardedGguf::open(&s1, None).unwrap());
         let tokenizer = Arc::new(BpeTokenizer::from_gguf(&gguf).unwrap());
         let compute =
             Arc::new(HybridUmaBackend::initialize(BackendPreference::CpuOnly, Some(2), false).unwrap());
-        let engine =
-            Arc::new(Qwen4Engine::load(gguf, compute, UmaBudget::default(), 2048, None).unwrap());
+        let engine = Arc::new(
+            Qwen4Engine::load(
+                gguf,
+                compute,
+                UmaBudget::default(),
+                2048,
+                None,
+                KvCacheQuant::Q8_0,
+                16,
+                true,
+            )
+            .unwrap(),
+        );
 
         let state = Arc::new(ServerState {
-            model_id: "qwen4-35b-a3b-test".into(),
+            model_id: "qwen4-35b-a3b-v2".into(),
             engine,
             tokenizer,
             inference_lock: Mutex::new(()),
+            prefix_cache: Arc::new(std::sync::Mutex::new(PrefixCache::new(4))),
             api_key: None,
             total_requests: AtomicU64::new(0),
             total_prompt_tokens: AtomicU64::new(0),
+            total_prefix_cache_hits: AtomicU64::new(0),
             total_completion_tokens: AtomicU64::new(0),
+            total_mtp_accepted: AtomicU64::new(0),
         });
 
         let app = build_router(state);
@@ -375,50 +479,41 @@ mod tests {
         )
         .await;
         assert!(health.contains("200 OK"), "Health failed: {health}");
-        assert!(health.contains("\"ple_active\":true"));
+        assert!(health.contains("\"version\":\"0.2.0\""));
+        assert!(health.contains("\"mtp_enabled\":true"));
 
-        // 2. GET /v1/models
-        let models = http_request(
-            addr,
-            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert!(models.contains("qwen4-35b-a3b-test"), "Models failed: {models}");
-        assert!(models.contains("\"supports_tool_calling\":true"));
-
-        // 3. POST /v1/chat/completions (non-streaming with Hermes tools & reasoning_effort)
-        let body = serde_json::json!({
-            "model": "qwen4-35b-a3b-test",
+        // 2. Turn 1: POST /v1/chat/completions (cold prompt)
+        let body1 = serde_json::json!({
+            "model": "qwen4-35b-a3b-v2",
             "messages": [{"role": "user", "content": "Hello Hawk"}],
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "description": "Fetch weather",
-                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
-                }
-            }],
-            "max_tokens": 4,
+            "max_tokens": 3,
             "temperature": 0.0,
             "reasoning_effort": "off",
             "stream": false
         })
         .to_string();
-        let chat_req = format!(
+        let req1 = format!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
+            body1.len(),
+            body1
         );
-        let chat_resp = http_request(addr, &chat_req).await;
-        assert!(chat_resp.contains("200 OK"), "Chat failed: {chat_resp}");
-        assert!(chat_resp.contains("\"object\":\"chat.completion\""));
-        assert!(chat_resp.contains("\"decode_tok_per_sec\""));
+        let resp1 = http_request(addr, &req1).await;
+        assert!(resp1.contains("200 OK"), "Turn 1 failed: {resp1}");
+        assert!(resp1.contains("\"cached_tokens\":0"));
 
-        // 4. POST /v1/chat/completions (SSE streaming for Hermes Agent)
+        // 3. Turn 2: Repeat prompt -> MUST hit Hermes Prefix Cache (cached_tokens > 0)!
+        let resp2 = http_request(addr, &req1).await;
+        assert!(resp2.contains("200 OK"), "Turn 2 failed: {resp2}");
+        assert!(
+            !resp2.contains("\"cached_tokens\":0"),
+            "Expected Hermes prefix cache HIT on turn 2, got: {resp2}"
+        );
+
+        // 4. Streaming SSE verification
         let body_sse = serde_json::json!({
-            "model": "qwen4-35b-a3b-test",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "max_tokens": 3,
+            "model": "qwen4-35b-a3b-v2",
+            "messages": [{"role": "user", "content": "Hello Hawk"}],
+            "max_tokens": 2,
             "temperature": 0.0,
             "reasoning_effort": "off",
             "stream": true

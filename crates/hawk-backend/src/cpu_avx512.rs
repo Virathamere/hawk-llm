@@ -114,6 +114,73 @@ impl CpuAvx512Backend {
         });
     }
 
+    /// 4-way register-blocked batched GEMM for prefill and MoE expert bucketing:
+    /// Computes `out[m * rows + r] = dot(W[r, ..], x[m * cols .. (m+1) * cols])`.
+    /// Dequantizes each weight block ONCE per 4 tokens, cutting DDR5 traffic by 4x on Zen 4!
+    pub fn gemm_batch(
+        &self,
+        ggml_type: GgmlType,
+        weight_bytes: &[u8],
+        rows: usize,
+        cols: usize,
+        batch_size: usize,
+        x_flat: &[f32],
+        out_flat: &mut [f32],
+    ) {
+        if batch_size == 0 {
+            return;
+        }
+        if batch_size == 1 {
+            self.matvec(ggml_type, weight_bytes, rows, cols, &x_flat[..cols], &mut out_flat[..rows]);
+            return;
+        }
+
+        debug_assert_eq!(x_flat.len(), batch_size * cols);
+        debug_assert_eq!(out_flat.len(), batch_size * rows);
+        let row_bytes = ggml_type.byte_size(cols);
+        let use_avx512 = self.has_avx512f;
+        let use_avx2 = self.has_avx2_fma;
+
+        // Compute row-major transposed results in parallel over output rows, then scatter cleanly
+        let row_results: Vec<Vec<f32>> = self.pool.install(|| {
+            (0..rows)
+                .into_par_iter()
+                .map(|r| {
+                    let row = &weight_bytes[r * row_bytes..(r + 1) * row_bytes];
+                    let mut res = vec![0.0f32; batch_size];
+                    let mut m = 0usize;
+                    while m + 4 <= batch_size {
+                        let x0 = &x_flat[m * cols..(m + 1) * cols];
+                        let x1 = &x_flat[(m + 1) * cols..(m + 2) * cols];
+                        let x2 = &x_flat[(m + 2) * cols..(m + 3) * cols];
+                        let x3 = &x_flat[(m + 3) * cols..(m + 4) * cols];
+                        let vals = dot_quantized_row_4x(
+                            ggml_type, row, x0, x1, x2, x3, use_avx512, use_avx2,
+                        );
+                        res[m] = vals[0];
+                        res[m + 1] = vals[1];
+                        res[m + 2] = vals[2];
+                        res[m + 3] = vals[3];
+                        m += 4;
+                    }
+                    while m < batch_size {
+                        let xm = &x_flat[m * cols..(m + 1) * cols];
+                        res[m] = dot_quantized_row(ggml_type, row, xm, use_avx512, use_avx2);
+                        m += 1;
+                    }
+                    res
+                })
+                .collect()
+        });
+
+        for r in 0..rows {
+            let rr = &row_results[r];
+            for m in 0..batch_size {
+                out_flat[m * rows + r] = rr[m];
+            }
+        }
+    }
+
     /// Fused RMSNorm with optional `+weight_offset` (0.0 standard, 1.0 Qwen4/Gemma zero-centered variant).
     pub fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, weight_offset: f32, out: &mut [f32]) {
         debug_assert_eq!(x.len(), weight.len());
@@ -544,6 +611,174 @@ fn dot_iq4_xs_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
     total
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn dot_quantized_row_4x(
+    ggml_type: GgmlType,
+    row_bytes: &[u8],
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+    use_avx512: bool,
+    use_avx2: bool,
+) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx512 {
+        match ggml_type {
+            GgmlType::Q8_0 => return unsafe { dot_q8_0_4x_avx512(row_bytes, x0, x1, x2, x3) },
+            GgmlType::Q4K => return unsafe { dot_q4_k_4x_avx512(row_bytes, x0, x1, x2, x3) },
+            GgmlType::F32 => {
+                if let Ok(floats) = bytemuck::try_cast_slice::<u8, f32>(row_bytes) {
+                    return unsafe { dot_f32_4x_avx512(floats, x0, x1, x2, x3) };
+                }
+            }
+            _ => {}
+        }
+    }
+    [
+        dot_quantized_row(ggml_type, row_bytes, x0, use_avx512, use_avx2),
+        dot_quantized_row(ggml_type, row_bytes, x1, use_avx512, use_avx2),
+        dot_quantized_row(ggml_type, row_bytes, x2, use_avx512, use_avx2),
+        dot_quantized_row(ggml_type, row_bytes, x3, use_avx512, use_avx2),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "fma")]
+unsafe fn dot_f32_4x_avx512(
+    w: &[f32],
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let n = w.len();
+    let mut a0 = _mm512_setzero_ps();
+    let mut a1 = _mm512_setzero_ps();
+    let mut a2 = _mm512_setzero_ps();
+    let mut a3 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let vw = unsafe { _mm512_loadu_ps(w.as_ptr().add(i)) };
+        a0 = _mm512_fmadd_ps(vw, unsafe { _mm512_loadu_ps(x0.as_ptr().add(i)) }, a0);
+        a1 = _mm512_fmadd_ps(vw, unsafe { _mm512_loadu_ps(x1.as_ptr().add(i)) }, a1);
+        a2 = _mm512_fmadd_ps(vw, unsafe { _mm512_loadu_ps(x2.as_ptr().add(i)) }, a2);
+        a3 = _mm512_fmadd_ps(vw, unsafe { _mm512_loadu_ps(x3.as_ptr().add(i)) }, a3);
+        i += 16;
+    }
+    let mut out = [
+        _mm512_reduce_add_ps(a0),
+        _mm512_reduce_add_ps(a1),
+        _mm512_reduce_add_ps(a2),
+        _mm512_reduce_add_ps(a3),
+    ];
+    while i < n {
+        let wi = w[i];
+        out[0] = wi.mul_add(x0[i], out[0]);
+        out[1] = wi.mul_add(x1[i], out[1]);
+        out[2] = wi.mul_add(x2[i], out[2]);
+        out[3] = wi.mul_add(x3[i], out[3]);
+        i += 1;
+    }
+    out
+}
+
+/// 4-token-shared AVX-512F Q8_0 dot product: loads & converts each 32-element block ONCE for 4 tokens.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "fma")]
+unsafe fn dot_q8_0_4x_avx512(
+    row_bytes: &[u8],
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mut totals = [0.0f32; 4];
+    for (b_idx, block) in row_bytes.chunks_exact(34).enumerate() {
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let q_ptr = block[2..].as_ptr() as *const __m128i;
+        let q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(unsafe { _mm_loadu_si128(q_ptr) }));
+        let q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(unsafe { _mm_loadu_si128(q_ptr.add(1)) }));
+        let off = b_idx * 32;
+
+        for (slot, x) in [x0, x1, x2, x3].into_iter().enumerate() {
+            let v0 = unsafe { _mm512_loadu_ps(x.as_ptr().add(off)) };
+            let v1 = unsafe { _mm512_loadu_ps(x.as_ptr().add(off + 16)) };
+            let acc = _mm512_fmadd_ps(q1, v1, _mm512_mul_ps(q0, v0));
+            totals[slot] = d.mul_add(_mm512_reduce_add_ps(acc), totals[slot]);
+        }
+    }
+    totals
+}
+
+/// 4-token-shared AVX-512F Q4_K super-block dot product: unpacks nibbles & scales ONCE for 4 tokens.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "fma")]
+unsafe fn dot_q4_k_4x_avx512(
+    row_bytes: &[u8],
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mask_lo = _mm512_set1_epi32(0x0F);
+    let mut totals = [0.0f32; 4];
+    let xs = [x0, x1, x2, x3];
+
+    for (sb_idx, block) in row_bytes.chunks_exact(144).enumerate() {
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let dmin = f16::from_le_bytes([block[2], block[3]]).to_f32();
+        let mut scales = [0u8; 12];
+        scales.copy_from_slice(&block[4..16]);
+        let qs = &block[16..144];
+        let sb_off = sb_idx * 256;
+
+        let mut is = 0usize;
+        let mut x_off = 0usize;
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(is, &scales);
+            let d1 = d * sc1 as f32;
+            let min1 = dmin * m1 as f32;
+            let (sc2, m2) = get_scale_min_k4(is + 1, &scales);
+            let d2 = d * sc2 as f32;
+            let min2 = dmin * m2 as f32;
+
+            let q_ptr = qs[chunk * 32..].as_ptr() as *const __m128i;
+            // Unpack both 16-byte halves ONCE and reuse across all 4 tokens
+            let u0 = _mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(q_ptr) });
+            let qlo0 = _mm512_cvtepi32_ps(_mm512_and_si512(u0, mask_lo));
+            let qhi0 = _mm512_cvtepi32_ps(_mm512_srli_epi32(u0, 4));
+
+            let u1 = _mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(q_ptr.add(1)) });
+            let qlo1 = _mm512_cvtepi32_ps(_mm512_and_si512(u1, mask_lo));
+            let qhi1 = _mm512_cvtepi32_ps(_mm512_srli_epi32(u1, 4));
+
+            for (slot, x) in xs.into_iter().enumerate() {
+                let p1_0 = unsafe { _mm512_loadu_ps(x.as_ptr().add(sb_off + x_off)) };
+                let p1_1 = unsafe { _mm512_loadu_ps(x.as_ptr().add(sb_off + x_off + 16)) };
+                let p2_0 = unsafe { _mm512_loadu_ps(x.as_ptr().add(sb_off + x_off + 32)) };
+                let p2_1 = unsafe { _mm512_loadu_ps(x.as_ptr().add(sb_off + x_off + 48)) };
+
+                let sq1 = _mm512_fmadd_ps(qlo1, p1_1, _mm512_mul_ps(qlo0, p1_0));
+                let sx1 = _mm512_add_ps(p1_0, p1_1);
+                let sq2 = _mm512_fmadd_ps(qhi1, p2_1, _mm512_mul_ps(qhi0, p2_0));
+                let sx2 = _mm512_add_ps(p2_0, p2_1);
+
+                totals[slot] += d1 * _mm512_reduce_add_ps(sq1) - min1 * _mm512_reduce_add_ps(sx1);
+                totals[slot] += d2 * _mm512_reduce_add_ps(sq2) - min2 * _mm512_reduce_add_ps(sx2);
+            }
+
+            x_off += 64;
+            is += 2;
+        }
+    }
+    totals
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +828,27 @@ mod tests {
                 out_q4k[r],
                 ref_val
             );
+        }
+
+        // 4-way batched GEMM verification (batch_size = 7 -> 1x4 + 3 remainder)
+        let batch = 7usize;
+        let mut x_batch = Vec::with_capacity(batch * cols);
+        for m in 0..batch {
+            for c in 0..cols {
+                x_batch.push(((m * 13 + c) as f32 * 0.09).sin() * 0.4);
+            }
+        }
+        let mut out_batch_q4k = vec![0.0f32; batch * rows];
+        backend.gemm_batch(GgmlType::Q4K, &q4k, rows, cols, batch, &x_batch, &mut out_batch_q4k);
+        for m in 0..batch {
+            let mut single = vec![0.0f32; rows];
+            backend.matvec(GgmlType::Q4K, &q4k, rows, cols, &x_batch[m * cols..(m + 1) * cols], &mut single);
+            for r in 0..rows {
+                assert!(
+                    (out_batch_q4k[m * rows + r] - single[r]).abs() < 1e-3,
+                    "gemm_batch Q4_K mismatch at m={m}, r={r}"
+                );
+            }
         }
     }
 }

@@ -1,4 +1,5 @@
-use std::ffi::CStr;
+use std::collections::HashMap;
+use std::ffi::{c_void, CStr};
 
 use anyhow::{anyhow, Context, Result};
 use ash::vk;
@@ -9,12 +10,15 @@ use tracing::{info, warn};
 pub const SHADER_MATVEC_F32: &str = include_str!("../../../kernels/vulkan/matvec_f32.wgsl");
 pub const SHADER_MATVEC_Q8_0: &str = include_str!("../../../kernels/vulkan/matvec_q8_0.wgsl");
 pub const SHADER_MATVEC_Q4_K: &str = include_str!("../../../kernels/vulkan/matvec_q4_k.wgsl");
+pub const SHADER_GEMM_F32: &str = include_str!("../../../kernels/vulkan/gemm_f32.wgsl");
+pub const SHADER_GEMM_Q8_0: &str = include_str!("../../../kernels/vulkan/gemm_q8_0.wgsl");
+pub const SHADER_GEMM_Q4_K: &str = include_str!("../../../kernels/vulkan/gemm_q4_k.wgsl");
 pub const SHADER_RMSNORM: &str = include_str!("../../../kernels/vulkan/rmsnorm.wgsl");
 pub const SHADER_SWIGLU: &str = include_str!("../../../kernels/vulkan/swiglu.wgsl");
 pub const SHADER_DELTANET_STEP: &str = include_str!("../../../kernels/vulkan/deltanet_step.wgsl");
 
 /// Compile a WGSL compute shader into SPIR-V words purely in Rust via `naga`.
-/// This eliminates any external Vulkan SDK / `glslc` requirement on Windows!
+/// Eliminates any external Vulkan SDK / `glslc` requirement on Windows.
 pub fn compile_wgsl_to_spirv(name: &str, wgsl_src: &str) -> Result<Vec<u32>> {
     let module = naga::front::wgsl::parse_str(wgsl_src)
         .map_err(|e| anyhow!("WGSL parse failed for {name}: {}", e.emit_to_string(wgsl_src)))?;
@@ -39,11 +43,14 @@ pub fn compile_wgsl_to_spirv(name: &str, wgsl_src: &str) -> Result<Vec<u32>> {
     Ok(words)
 }
 
-/// Compiled SPIR-V bytecode bundle for all Hawk-LLM RDNA 3 compute kernels.
+/// Compiled SPIR-V bytecode bundle for all Hawk-LLM RDNA 3 compute kernels (decode + batched prefill).
 pub struct CompiledShaderBundle {
     pub matvec_f32: Vec<u32>,
     pub matvec_q8_0: Vec<u32>,
     pub matvec_q4_k: Vec<u32>,
+    pub gemm_f32: Vec<u32>,
+    pub gemm_q8_0: Vec<u32>,
+    pub gemm_q4_k: Vec<u32>,
     pub rmsnorm: Vec<u32>,
     pub swiglu: Vec<u32>,
     pub deltanet_step: Vec<u32>,
@@ -55,6 +62,9 @@ impl CompiledShaderBundle {
             matvec_f32: compile_wgsl_to_spirv("matvec_f32", SHADER_MATVEC_F32)?,
             matvec_q8_0: compile_wgsl_to_spirv("matvec_q8_0", SHADER_MATVEC_Q8_0)?,
             matvec_q4_k: compile_wgsl_to_spirv("matvec_q4_k", SHADER_MATVEC_Q4_K)?,
+            gemm_f32: compile_wgsl_to_spirv("gemm_f32", SHADER_GEMM_F32)?,
+            gemm_q8_0: compile_wgsl_to_spirv("gemm_q8_0", SHADER_GEMM_Q8_0)?,
+            gemm_q4_k: compile_wgsl_to_spirv("gemm_q4_k", SHADER_GEMM_Q4_K)?,
             rmsnorm: compile_wgsl_to_spirv("rmsnorm", SHADER_RMSNORM)?,
             swiglu: compile_wgsl_to_spirv("swiglu", SHADER_SWIGLU)?,
             deltanet_step: compile_wgsl_to_spirv("deltanet_step", SHADER_DELTANET_STEP)?,
@@ -78,26 +88,108 @@ pub struct VulkanDeviceInfo {
     pub subgroup_size: u32,
 }
 
+/// Persistently mapped UMA buffer (zero per-token `vkMapMemory`/`vkAllocateMemory` overhead!).
+struct MappedUmaBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    capacity: usize,
+    mapped_ptr: *mut c_void,
+}
+
+impl MappedUmaBuffer {
+    fn new(
+        device: &ash::Device,
+        mem_type_idx: u32,
+        capacity: usize,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self> {
+        let alloc_size = capacity.max(64).div_ceil(16) * 16;
+        let b_info = vk::BufferCreateInfo::default()
+            .size(alloc_size as u64)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { device.create_buffer(&b_info, None) }?;
+        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+
+        let m_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type_idx);
+        let memory = unsafe { device.allocate_memory(&m_info, None) }?;
+        unsafe { device.bind_buffer_memory(buffer, memory, 0) }?;
+        let mapped_ptr =
+            unsafe { device.map_memory(memory, 0, alloc_size as u64, vk::MemoryMapFlags::empty()) }?;
+
+        Ok(Self {
+            buffer,
+            memory,
+            capacity: alloc_size,
+            mapped_ptr,
+        })
+    }
+
+    #[inline]
+    fn write_bytes(&self, src: &[u8]) {
+        debug_assert!(src.len() <= self.capacity);
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.mapped_ptr as *mut u8, src.len());
+        }
+    }
+
+    #[inline]
+    fn read_bytes(&self, dst: &mut [u8]) {
+        debug_assert!(dst.len() <= self.capacity);
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.mapped_ptr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+    }
+
+    fn destroy(&self, device: &ash::Device) {
+        unsafe {
+            device.unmap_memory(self.memory);
+            device.destroy_buffer(self.buffer, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Persistent GPU-resident weight tensor uploaded once to Radeon 780M UMA VRAM.
+struct ResidentWeightBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    byte_len: usize,
+}
+
 /// Native Vulkan Compute Backend targeting AMD Radeon 780M (RDNA 3 / gfx1103) under Windows & Linux.
-/// Dynamically loads `vulkan-1.dll` / `libvulkan.so.1` via `ash::Entry::load()`.
+/// v0.2: Features a persistent VRAM weight cache and pre-allocated reusable scratch arena + fence
+/// for zero-allocation per-token decode and 4-token-tiled batched prefill GEMM.
 pub struct VulkanRdna3Backend {
     _entry: ash::Entry,
     instance: ash::Instance,
     device: ash::Device,
-    physical_device: vk::PhysicalDevice,
     compute_queue: vk::Queue,
     command_pool: vk::CommandPool,
+    reusable_cb: vk::CommandBuffer,
+    reusable_fence: vk::Fence,
     descriptor_pool: vk::DescriptorPool,
     descriptor_set_layout_4: vk::DescriptorSetLayout,
+    reusable_ds: vk::DescriptorSet,
     pipeline_layout_4: vk::PipelineLayout,
     pipeline_matvec_f32: vk::Pipeline,
     pipeline_matvec_q8_0: vk::Pipeline,
     pipeline_matvec_q4_k: vk::Pipeline,
+    pipeline_gemm_f32: vk::Pipeline,
+    pipeline_gemm_q8_0: vk::Pipeline,
+    pipeline_gemm_q4_k: vk::Pipeline,
+    scratch_params: MappedUmaBuffer,
+    scratch_input: MappedUmaBuffer,
+    scratch_output: MappedUmaBuffer,
+    scratch_ephemeral_weight: MappedUmaBuffer,
+    resident_weights: HashMap<String, ResidentWeightBuffer>,
+    pub resident_vram_bytes: u64,
     pub info: VulkanDeviceInfo,
     uma_memory_type_index: u32,
 }
 
-// SAFETY: Access to Vulkan command submission is synchronized by caller / mutex at HybridUmaBackend level.
 unsafe impl Send for VulkanRdna3Backend {}
 unsafe impl Sync for VulkanRdna3Backend {}
 
@@ -114,12 +206,12 @@ impl VulkanRdna3Backend {
         };
 
         let app_name = c"hawk-llm";
-        let engine_name = c"hawk-rdna3";
+        let engine_name = c"hawk-rdna3-v2";
         let app_info = vk::ApplicationInfo::default()
             .application_name(app_name)
-            .application_version(vk::make_api_version(0, 0, 1, 0))
+            .application_version(vk::make_api_version(0, 0, 2, 0))
             .engine_name(engine_name)
-            .engine_version(vk::make_api_version(0, 0, 1, 0))
+            .engine_version(vk::make_api_version(0, 0, 2, 0))
             .api_version(vk::make_api_version(0, 1, 2, 0));
 
         let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
@@ -138,7 +230,6 @@ impl VulkanRdna3Backend {
             return Ok(None);
         }
 
-        // Score devices: strongly prefer AMD (0x1002) Radeon 780M / integrated APU or discrete GPU
         let mut best: Option<(i32, vk::PhysicalDevice, VulkanDeviceInfo, u32)> = None;
         for pdev in pdevs {
             let props = unsafe { instance.get_physical_device_properties(pdev) };
@@ -159,7 +250,6 @@ impl VulkanRdna3Backend {
             let is_amd = props.vendor_id == 0x1002;
             let is_integrated_apu = props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
 
-            // Detect UMA zero-copy memory type (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT)
             let mut uma_mem_idx = None;
             let mut host_mem_idx = None;
             for i in 0..mem_props.memory_type_count {
@@ -222,7 +312,7 @@ impl VulkanRdna3Backend {
                 shared_gtt_heap_bytes,
                 compute_queue_family: q_idx as u32,
                 max_workgroup_size_x: props.limits.max_compute_work_group_size[0],
-                subgroup_size: if is_amd { 32 } else { 32 },
+                subgroup_size: 32,
             };
 
             if best.as_ref().is_none_or(|b| score > b.0) {
@@ -250,7 +340,13 @@ impl VulkanRdna3Backend {
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let command_pool = unsafe { device.create_command_pool(&pool_info, None) }?;
 
-        // 4-binding compute layout: uniform params + 3 storage buffers (weights, input, output)
+        let cb_alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let reusable_cb = unsafe { device.allocate_command_buffers(&cb_alloc) }?[0];
+        let reusable_fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -285,18 +381,22 @@ impl VulkanRdna3Backend {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: 64,
+                descriptor_count: 16,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 192,
+                descriptor_count: 48,
             },
         ];
         let dp_info = vk::DescriptorPoolCreateInfo::default()
             .pool_sizes(&pool_sizes)
-            .max_sets(64)
-            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
+            .max_sets(16);
         let descriptor_pool = unsafe { device.create_descriptor_pool(&dp_info, None) }?;
+
+        let ds_alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(&layouts);
+        let reusable_ds = unsafe { device.allocate_descriptor_sets(&ds_alloc) }?[0];
 
         let shaders = CompiledShaderBundle::compile_all()?;
         let pipeline_matvec_f32 =
@@ -305,9 +405,41 @@ impl VulkanRdna3Backend {
             create_compute_pipeline(&device, pipeline_layout_4, &shaders.matvec_q8_0)?;
         let pipeline_matvec_q4_k =
             create_compute_pipeline(&device, pipeline_layout_4, &shaders.matvec_q4_k)?;
+        let pipeline_gemm_f32 =
+            create_compute_pipeline(&device, pipeline_layout_4, &shaders.gemm_f32)?;
+        let pipeline_gemm_q8_0 =
+            create_compute_pipeline(&device, pipeline_layout_4, &shaders.gemm_q8_0)?;
+        let pipeline_gemm_q4_k =
+            create_compute_pipeline(&device, pipeline_layout_4, &shaders.gemm_q4_k)?;
+
+        // Pre-allocate persistently mapped UMA scratch arena (zero alloc per token!)
+        let scratch_params = MappedUmaBuffer::new(
+            &device,
+            uma_memory_type_index,
+            256,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )?;
+        let scratch_input = MappedUmaBuffer::new(
+            &device,
+            uma_memory_type_index,
+            16 * 1024 * 1024, // 16 MiB activation scratch (supports ubatch=512 * 8192 * f32)
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        let scratch_output = MappedUmaBuffer::new(
+            &device,
+            uma_memory_type_index,
+            16 * 1024 * 1024,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        let scratch_ephemeral_weight = MappedUmaBuffer::new(
+            &device,
+            uma_memory_type_index,
+            4 * 1024 * 1024,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
 
         info!(
-            "Vulkan RDNA3 backend active: {} (VRAM={:.2} GiB, GTT={:.2} GiB, UMA zero-copy={})",
+            "Vulkan RDNA3 v0.2 backend active: {} (VRAM={:.2} GiB, GTT={:.2} GiB, UMA zero-copy={}, persistent arena ready)",
             info.device_name,
             info.vram_heap_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             info.shared_gtt_heap_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -318,23 +450,79 @@ impl VulkanRdna3Backend {
             _entry: entry,
             instance,
             device,
-            physical_device,
             compute_queue,
             command_pool,
+            reusable_cb,
+            reusable_fence,
             descriptor_pool,
             descriptor_set_layout_4,
+            reusable_ds,
             pipeline_layout_4,
             pipeline_matvec_f32,
             pipeline_matvec_q8_0,
             pipeline_matvec_q4_k,
+            pipeline_gemm_f32,
+            pipeline_gemm_q8_0,
+            pipeline_gemm_q4_k,
+            scratch_params,
+            scratch_input,
+            scratch_output,
+            scratch_ephemeral_weight,
+            resident_weights: HashMap::new(),
+            resident_vram_bytes: 0,
             info,
             uma_memory_type_index,
         }))
     }
 
-    /// Execute a GPU matrix-vector dispatch on AMD Radeon 780M using UMA zero-copy buffers.
-    pub fn matvec_gpu(
-        &self,
+    /// Pre-upload a Tier 0 / Tier 1 tensor ONCE into persistent Radeon 780M VRAM.
+    pub fn upload_persistent_tensor(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        if self.resident_weights.contains_key(name) {
+            return Ok(());
+        }
+        let alloc_size = bytes.len().max(16).div_ceil(4) * 4;
+        let b_info = vk::BufferCreateInfo::default()
+            .size(alloc_size as u64)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { self.device.create_buffer(&b_info, None) }?;
+        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+
+        let m_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(self.uma_memory_type_index);
+        let memory = unsafe { self.device.allocate_memory(&m_info, None) }?;
+        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }?;
+
+        unsafe {
+            let ptr = self
+                .device
+                .map_memory(memory, 0, alloc_size as u64, vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            self.device.unmap_memory(memory);
+        }
+
+        self.resident_vram_bytes += alloc_size as u64;
+        self.resident_weights.insert(
+            name.to_owned(),
+            ResidentWeightBuffer {
+                buffer,
+                memory,
+                byte_len: alloc_size,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn has_persistent_tensor(&self, name: &str) -> bool {
+        self.resident_weights.contains_key(name)
+    }
+
+    /// Zero-allocation single-token GPU GEMV using persistent VRAM weight cache and pre-mapped scratch arena.
+    pub fn matvec_gpu_cached(
+        &mut self,
+        tensor_name: Option<&str>,
+        weight_byte_offset: u64,
         ggml_type: hawk_gguf::GgmlType,
         weight_bytes: &[u8],
         rows: usize,
@@ -352,162 +540,204 @@ impl VulkanRdna3Backend {
                 self.pipeline_matvec_q4_k,
                 [rows as u32, cols as u32, (cols / 256) as u32, 0],
             ),
-            other => return Err(anyhow!("Vulkan fast shader not yet bound for {other:?}")),
+            other => return Err(anyhow!("Vulkan shader not bound for {other:?}")),
         };
 
-        let _ = self.physical_device;
-        let params_bytes: &[u8] = bytemuck::cast_slice(&params_words);
         let x_bytes: &[u8] = bytemuck::cast_slice(x);
-        let out_byte_len = std::mem::size_of_val(out);
+        let out_bytes: &mut [u8] = bytemuck::cast_slice_mut(out);
+        self.ensure_scratch_capacity(x_bytes.len(), out_bytes.len())?;
 
-        // Pad weight buffer to 4-byte multiple for u32 storage access
-        let weight_alloc_len = weight_bytes.len().div_ceil(4) * 4;
+        let (w_buf, w_off, w_range) = self.resolve_weight_binding(tensor_name, weight_byte_offset, weight_bytes)?;
 
-        let (buf_p, mem_p) = self.alloc_uma_buffer(
-            params_bytes.len(),
-            vk::BufferUsageFlags::UNIFORM_BUFFER,
-            Some(params_bytes),
-        )?;
-        let (buf_w, mem_w) = self.alloc_uma_buffer(
-            weight_alloc_len,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            Some(weight_bytes),
-        )?;
-        let (buf_x, mem_x) = self.alloc_uma_buffer(
-            x_bytes.len(),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            Some(x_bytes),
-        )?;
-        let (buf_o, mem_o) = self.alloc_uma_buffer(
-            out_byte_len,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            None,
-        )?;
+        self.scratch_params.write_bytes(bytemuck::cast_slice(&params_words));
+        self.scratch_input.write_bytes(x_bytes);
 
-        let layouts = [self.descriptor_set_layout_4];
-        let ds_alloc = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(self.descriptor_pool)
-            .set_layouts(&layouts);
-        let ds = unsafe { self.device.allocate_descriptor_sets(&ds_alloc) }?[0];
+        self.dispatch_compute_4(pipeline, w_buf, w_off, w_range, rows as u32, 1)?;
+        self.scratch_output.read_bytes(out_bytes);
+        Ok(())
+    }
 
+    /// Batched multi-token GPU GEMM (`C[M, rows] = X[M, cols] * W[rows, cols]^T`) using 4-token-tiled RDNA 3 shaders.
+    pub fn gemm_gpu_cached(
+        &mut self,
+        tensor_name: Option<&str>,
+        weight_byte_offset: u64,
+        ggml_type: hawk_gguf::GgmlType,
+        weight_bytes: &[u8],
+        rows: usize,
+        cols: usize,
+        batch_size: usize,
+        x_flat: &[f32],
+        out_flat: &mut [f32],
+    ) -> Result<()> {
+        let (pipeline, params_words): (vk::Pipeline, [u32; 4]) = match ggml_type {
+            hawk_gguf::GgmlType::F32 => (
+                self.pipeline_gemm_f32,
+                [rows as u32, cols as u32, batch_size as u32, 0],
+            ),
+            hawk_gguf::GgmlType::Q8_0 => (
+                self.pipeline_gemm_q8_0,
+                [rows as u32, cols as u32, (cols / 32) as u32, batch_size as u32],
+            ),
+            hawk_gguf::GgmlType::Q4K => (
+                self.pipeline_gemm_q4_k,
+                [rows as u32, cols as u32, (cols / 256) as u32, batch_size as u32],
+            ),
+            other => return Err(anyhow!("Vulkan GEMM shader not bound for {other:?}")),
+        };
+
+        let x_bytes: &[u8] = bytemuck::cast_slice(x_flat);
+        let out_bytes: &mut [u8] = bytemuck::cast_slice_mut(out_flat);
+        self.ensure_scratch_capacity(x_bytes.len(), out_bytes.len())?;
+
+        let (w_buf, w_off, w_range) = self.resolve_weight_binding(tensor_name, weight_byte_offset, weight_bytes)?;
+
+        self.scratch_params.write_bytes(bytemuck::cast_slice(&params_words));
+        self.scratch_input.write_bytes(x_bytes);
+
+        let group_y = (batch_size as u32).div_ceil(4);
+        self.dispatch_compute_4(pipeline, w_buf, w_off, w_range, rows as u32, group_y)?;
+        self.scratch_output.read_bytes(out_bytes);
+        Ok(())
+    }
+
+    fn resolve_weight_binding(
+        &mut self,
+        tensor_name: Option<&str>,
+        weight_byte_offset: u64,
+        weight_bytes: &[u8],
+    ) -> Result<(vk::Buffer, u64, u64)> {
+        if let Some(name) = tensor_name {
+            if let Some(res) = self.resident_weights.get(name) {
+                let slice_len = weight_bytes.len().div_ceil(4) * 4;
+                if (weight_byte_offset as usize) + slice_len <= res.byte_len {
+                    // Storage buffer offset must be aligned; if 16-byte aligned, bind sub-range directly!
+                    if weight_byte_offset % 16 == 0 {
+                        return Ok((res.buffer, weight_byte_offset, slice_len as u64));
+                    }
+                }
+            }
+        }
+
+        // Ephemeral fallback using pre-mapped scratch buffer (grows only if needed)
+        let needed = weight_bytes.len().div_ceil(4) * 4;
+        if needed > self.scratch_ephemeral_weight.capacity {
+            self.scratch_ephemeral_weight.destroy(&self.device);
+            self.scratch_ephemeral_weight = MappedUmaBuffer::new(
+                &self.device,
+                self.uma_memory_type_index,
+                needed.next_power_of_two(),
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+        }
+        self.scratch_ephemeral_weight.write_bytes(weight_bytes);
+        Ok((self.scratch_ephemeral_weight.buffer, 0, needed as u64))
+    }
+
+    fn ensure_scratch_capacity(&mut self, in_bytes: usize, out_bytes: usize) -> Result<()> {
+        if in_bytes > self.scratch_input.capacity {
+            self.scratch_input.destroy(&self.device);
+            self.scratch_input = MappedUmaBuffer::new(
+                &self.device,
+                self.uma_memory_type_index,
+                in_bytes.next_power_of_two(),
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+        }
+        if out_bytes > self.scratch_output.capacity {
+            self.scratch_output.destroy(&self.device);
+            self.scratch_output = MappedUmaBuffer::new(
+                &self.device,
+                self.uma_memory_type_index,
+                out_bytes.next_power_of_two(),
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_compute_4(
+        &self,
+        pipeline: vk::Pipeline,
+        w_buf: vk::Buffer,
+        w_off: u64,
+        w_range: u64,
+        group_x: u32,
+        group_y: u32,
+    ) -> Result<()> {
         let info_p = [vk::DescriptorBufferInfo::default()
-            .buffer(buf_p)
+            .buffer(self.scratch_params.buffer)
             .offset(0)
-            .range(vk::WHOLE_SIZE)];
+            .range(16)];
         let info_w = [vk::DescriptorBufferInfo::default()
-            .buffer(buf_w)
-            .offset(0)
-            .range(vk::WHOLE_SIZE)];
+            .buffer(w_buf)
+            .offset(w_off)
+            .range(w_range)];
         let info_x = [vk::DescriptorBufferInfo::default()
-            .buffer(buf_x)
+            .buffer(self.scratch_input.buffer)
             .offset(0)
             .range(vk::WHOLE_SIZE)];
         let info_o = [vk::DescriptorBufferInfo::default()
-            .buffer(buf_o)
+            .buffer(self.scratch_output.buffer)
             .offset(0)
             .range(vk::WHOLE_SIZE)];
 
         let writes = [
             vk::WriteDescriptorSet::default()
-                .dst_set(ds)
+                .dst_set(self.reusable_ds)
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(&info_p),
             vk::WriteDescriptorSet::default()
-                .dst_set(ds)
+                .dst_set(self.reusable_ds)
                 .dst_binding(1)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&info_w),
             vk::WriteDescriptorSet::default()
-                .dst_set(ds)
+                .dst_set(self.reusable_ds)
                 .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&info_x),
             vk::WriteDescriptorSet::default()
-                .dst_set(ds)
+                .dst_set(self.reusable_ds)
                 .dst_binding(3)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&info_o),
         ];
-        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
-
-        let cb_alloc = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.command_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        let cb = unsafe { self.device.allocate_command_buffers(&cb_alloc) }?[0];
 
         unsafe {
+            self.device.update_descriptor_sets(&writes, &[]);
+            self.device.reset_fences(&[self.reusable_fence])?;
+            self.device
+                .reset_command_buffer(self.reusable_cb, vk::CommandBufferResetFlags::empty())?;
+
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.begin_command_buffer(cb, &begin)?;
-            self.device
-                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            self.device.begin_command_buffer(self.reusable_cb, &begin)?;
+            self.device.cmd_bind_pipeline(
+                self.reusable_cb,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline,
+            );
             self.device.cmd_bind_descriptor_sets(
-                cb,
+                self.reusable_cb,
                 vk::PipelineBindPoint::COMPUTE,
                 self.pipeline_layout_4,
                 0,
-                &[ds],
+                &[self.reusable_ds],
                 &[],
             );
-            self.device.cmd_dispatch(cb, rows as u32, 1, 1);
-            self.device.end_command_buffer(cb)?;
+            self.device.cmd_dispatch(self.reusable_cb, group_x, group_y, 1);
+            self.device.end_command_buffer(self.reusable_cb)?;
 
-            let cbs = [cb];
+            let cbs = [self.reusable_cb];
             let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
             self.device
-                .queue_submit(self.compute_queue, &submit, vk::Fence::null())?;
-            self.device.queue_wait_idle(self.compute_queue)?;
-
-            // Read back directly from coherent UMA memory
-            let ptr = self
-                .device
-                .map_memory(mem_o, 0, out_byte_len as u64, vk::MemoryMapFlags::empty())?;
-            std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr() as *mut u8, out_byte_len);
-            self.device.unmap_memory(mem_o);
-
-            self.device.free_command_buffers(self.command_pool, &[cb]);
-            let _ = self.device.free_descriptor_sets(self.descriptor_pool, &[ds]);
-            for (b, m) in [(buf_p, mem_p), (buf_w, mem_w), (buf_x, mem_x), (buf_o, mem_o)] {
-                self.device.destroy_buffer(b, None);
-                self.device.free_memory(m, None);
-            }
+                .queue_submit(self.compute_queue, &submit, self.reusable_fence)?;
+            self.device
+                .wait_for_fences(&[self.reusable_fence], true, u64::MAX)?;
         }
-
         Ok(())
-    }
-
-    fn alloc_uma_buffer(
-        &self,
-        size: usize,
-        usage: vk::BufferUsageFlags,
-        initial_data: Option<&[u8]>,
-    ) -> Result<(vk::Buffer, vk::DeviceMemory)> {
-        let alloc_size = size.max(16) as u64;
-        let b_info = vk::BufferCreateInfo::default()
-            .size(alloc_size)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = unsafe { self.device.create_buffer(&b_info, None) }?;
-        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-
-        let m_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(self.uma_memory_type_index);
-        let memory = unsafe { self.device.allocate_memory(&m_info, None) }?;
-        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }?;
-
-        if let Some(src) = initial_data {
-            unsafe {
-                let ptr = self
-                    .device
-                    .map_memory(memory, 0, alloc_size, vk::MemoryMapFlags::empty())?;
-                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr as *mut u8, src.len());
-                self.device.unmap_memory(memory);
-            }
-        }
-        Ok((buffer, memory))
     }
 }
 
@@ -515,9 +745,21 @@ impl Drop for VulkanRdna3Backend {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            for res in self.resident_weights.values() {
+                self.device.destroy_buffer(res.buffer, None);
+                self.device.free_memory(res.memory, None);
+            }
+            self.scratch_params.destroy(&self.device);
+            self.scratch_input.destroy(&self.device);
+            self.scratch_output.destroy(&self.device);
+            self.scratch_ephemeral_weight.destroy(&self.device);
+            self.device.destroy_fence(self.reusable_fence, None);
             self.device.destroy_pipeline(self.pipeline_matvec_f32, None);
             self.device.destroy_pipeline(self.pipeline_matvec_q8_0, None);
             self.device.destroy_pipeline(self.pipeline_matvec_q4_k, None);
+            self.device.destroy_pipeline(self.pipeline_gemm_f32, None);
+            self.device.destroy_pipeline(self.pipeline_gemm_q8_0, None);
+            self.device.destroy_pipeline(self.pipeline_gemm_q4_k, None);
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout_4, None);
             self.device
@@ -546,8 +788,9 @@ fn create_compute_pipeline(
     let cp_info = [vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(layout)];
-    let pipelines = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &cp_info, None) }
-        .map_err(|(_, e)| anyhow!("Vulkan compute pipeline creation failed: {e:?}"))?;
+    let pipelines =
+        unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &cp_info, None) }
+            .map_err(|(_, e)| anyhow!("Vulkan compute pipeline creation failed: {e:?}"))?;
     unsafe { device.destroy_shader_module(module, None) };
     Ok(pipelines[0])
 }
@@ -563,6 +806,9 @@ mod tests {
             ("matvec_f32", &bundle.matvec_f32),
             ("matvec_q8_0", &bundle.matvec_q8_0),
             ("matvec_q4_k", &bundle.matvec_q4_k),
+            ("gemm_f32", &bundle.gemm_f32),
+            ("gemm_q8_0", &bundle.gemm_q8_0),
+            ("gemm_q4_k", &bundle.gemm_q4_k),
             ("rmsnorm", &bundle.rmsnorm),
             ("swiglu", &bundle.swiglu),
             ("deltanet_step", &bundle.deltanet_step),

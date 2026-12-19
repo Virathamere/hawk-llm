@@ -7,9 +7,9 @@ pub mod vulkan_rdna3;
 use std::sync::Mutex;
 
 use anyhow::Result;
-use hawk_gguf::GgmlType;
+use hawk_gguf::{GgmlType, ShardedGguf};
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 
 pub use cpu_avx512::CpuAvx512Backend;
 pub use hardware::HardwareProfile;
@@ -19,7 +19,7 @@ pub use vulkan_rdna3::{CompiledShaderBundle, VulkanDeviceInfo, VulkanRdna3Backen
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackendPreference {
-    /// Optimal for Ryzen 7 H 255 + Radeon 780M: Vulkan RDNA 3 for VRAM-resident core +
+    /// Optimal for Ryzen 7 H 255 + Radeon 780M: Vulkan RDNA 3 persistent VRAM for core +
     /// optional ROCm WMMA for prefill + Zen 4 AVX-512 for RAM-resident MoE experts & PLE.
     HybridUma,
     /// Force Vulkan GPU wherever supported, fallback to CPU AVX-512.
@@ -34,12 +34,13 @@ pub struct BackendSummary {
     pub cpu_simd: String,
     pub cpu_threads: usize,
     pub vulkan_device: Option<VulkanDeviceInfo>,
+    pub vulkan_resident_vram_bytes: u64,
     pub rocm_device: Option<RocmDeviceInfo>,
 }
 
 /// Unified hybrid compute engine combining:
-/// - Zen 4 AVX-512 physical cores (`CpuAvx512Backend`)
-/// - Radeon 780M Vulkan RDNA 3 (`VulkanRdna3Backend`)
+/// - Zen 4 AVX-512 physical cores (`CpuAvx512Backend`, 4-way batched GEMM + single-token GEMV)
+/// - Radeon 780M Vulkan RDNA 3 (`VulkanRdna3Backend`, persistent VRAM weight cache + 4-token GEMM)
 /// - Optional Windows ROCm/HIP WMMA prefill (`RocmHipBackend`)
 pub struct HybridUmaBackend {
     pub preference: BackendPreference,
@@ -71,7 +72,7 @@ impl HybridUmaBackend {
         };
 
         info!(
-            "Hawk-LLM backend ready: mode={:?}, cpu={} ({} threads), vulkan={}, rocm={}",
+            "Hawk-LLM v0.2 backend ready: mode={:?}, cpu={} ({} threads), vulkan={}, rocm={}",
             preference,
             cpu.simd_name(),
             cpu.num_threads,
@@ -88,26 +89,72 @@ impl HybridUmaBackend {
         })
     }
 
+    /// Pre-upload all Tier 0 (`VramResident`) and Tier 1 (`VramHotExperts`) tensors ONCE into
+    /// persistent Radeon 780M UMA VRAM so decode and prefill incur zero per-token allocation overhead.
+    pub fn preupload_vram_tensors(&self, gguf: &ShardedGguf, plan: &UmaPlacementPlan) -> usize {
+        let Some(vk_mutex) = &self.vulkan else {
+            return 0;
+        };
+        let Ok(mut vk) = vk_mutex.lock() else {
+            return 0;
+        };
+
+        let mut uploaded = 0usize;
+        for (name, &tier) in &plan.assignments {
+            if !matches!(tier, PlacementTier::VramResident | PlacementTier::VramHotExperts) {
+                continue;
+            }
+            let Ok(info) = gguf.tensor_info(name) else {
+                continue;
+            };
+            if !matches!(info.ggml_type, GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K) {
+                continue;
+            }
+            let Ok(bytes) = gguf.tensor_bytes(name) else {
+                continue;
+            };
+            match vk.upload_persistent_tensor(name, bytes) {
+                Ok(()) => uploaded += 1,
+                Err(e) => {
+                    warn!("Stopping VRAM pre-upload after {uploaded} tensors ({name}): {e}");
+                    break;
+                }
+            }
+        }
+        info!(
+            "Pre-uploaded {uploaded} persistent tensors ({:.2} GiB) into Radeon 780M VRAM cache",
+            bytes_to_gib(vk.resident_vram_bytes)
+        );
+        uploaded
+    }
+
     pub fn summary(&self) -> BackendSummary {
-        let vulkan_device = self
+        let (vulkan_device, vulkan_resident_vram_bytes) = self
             .vulkan
             .as_ref()
-            .and_then(|v| v.lock().ok().map(|guard| guard.info.clone()));
+            .and_then(|v| {
+                v.lock()
+                    .ok()
+                    .map(|guard| (Some(guard.info.clone()), guard.resident_vram_bytes))
+            })
+            .unwrap_or((None, 0));
         let rocm_device = self.rocm.as_ref().map(|r| r.info.clone());
         BackendSummary {
             preference: self.preference,
             cpu_simd: self.cpu.simd_name().to_owned(),
             cpu_threads: self.cpu.num_threads,
             vulkan_device,
+            vulkan_resident_vram_bytes,
             rocm_device,
         }
     }
 
-    /// Execute a matrix-vector multiply routed according to its Hawk-UMA `PlacementTier`.
-    /// - VRAM tiers (`VramResident` / `VramHotExperts`) dispatch to Vulkan RDNA 3 when active and large enough.
-    /// - RAM tiers (`RamCpuAvx512`) execute directly on Zen 4 AVX-512 physical cores (zero bounce!).
-    pub fn matvec_tiered(
+    /// Single-token GEMV routed according to Hawk-UMA `PlacementTier` using persistent Vulkan VRAM cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_named(
         &self,
+        tensor_name: Option<&str>,
+        weight_byte_offset: u64,
         tier: PlacementTier,
         ggml_type: GgmlType,
         weight_bytes: &[u8],
@@ -123,8 +170,20 @@ impl HybridUmaBackend {
 
         if gpu_eligible {
             if let Some(vk_mutex) = &self.vulkan {
-                if let Ok(vk) = vk_mutex.lock() {
-                    if vk.matvec_gpu(ggml_type, weight_bytes, rows, cols, x, out).is_ok() {
+                if let Ok(mut vk) = vk_mutex.lock() {
+                    if vk
+                        .matvec_gpu_cached(
+                            tensor_name,
+                            weight_byte_offset,
+                            ggml_type,
+                            weight_bytes,
+                            rows,
+                            cols,
+                            x,
+                            out,
+                        )
+                        .is_ok()
+                    {
                         return;
                     }
                 }
@@ -134,9 +193,12 @@ impl HybridUmaBackend {
         self.cpu.matvec(ggml_type, weight_bytes, rows, cols, x, out);
     }
 
-    /// Accumulating matrix-vector multiply used for Top-K MoE expert aggregation.
-    pub fn matvec_acc_tiered(
+    /// Accumulating GEMV used for Top-K MoE expert aggregation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_acc_named(
         &self,
+        tensor_name: Option<&str>,
+        weight_byte_offset: u64,
         tier: PlacementTier,
         ggml_type: GgmlType,
         weight_bytes: &[u8],
@@ -154,8 +216,20 @@ impl HybridUmaBackend {
         {
             let mut tmp = vec![0.0f32; rows];
             if let Some(vk_mutex) = &self.vulkan {
-                if let Ok(vk) = vk_mutex.lock() {
-                    if vk.matvec_gpu(ggml_type, weight_bytes, rows, cols, x, &mut tmp).is_ok() {
+                if let Ok(mut vk) = vk_mutex.lock() {
+                    if vk
+                        .matvec_gpu_cached(
+                            tensor_name,
+                            weight_byte_offset,
+                            ggml_type,
+                            weight_bytes,
+                            rows,
+                            cols,
+                            x,
+                            &mut tmp,
+                        )
+                        .is_ok()
+                    {
                         for i in 0..rows {
                             out[i] += scale * tmp[i];
                         }
@@ -169,47 +243,94 @@ impl HybridUmaBackend {
             .matvec_acc(ggml_type, weight_bytes, rows, cols, x, scale, out);
     }
 
-    /// Prefill matrix-matrix multiply `C[M, N] = A[M, K] * W[N, K]^T`.
-    /// Uses optional ROCm/HIP RDNA 3 WMMA accelerator when available for large prompts,
-    /// otherwise dispatches across Vulkan/AVX-512.
-    pub fn gemm_prefill(
+    /// Batched multi-token GEMM for prefill & MoE expert bucketing:
+    /// `out_flat[m * rows + r] = dot(W[r, ..], x_flat[m * cols .. (m+1) * cols])`.
+    /// Dispatch hierarchy:
+    /// 1. Optional Windows ROCm/HIP RDNA 3 WMMA (`m >= 16`, F16)
+    /// 2. Persistent Vulkan RDNA 3 4-token-tiled GEMM (Tier 0/1, F32/Q8_0/Q4_K)
+    /// 3. 4-way register-blocked Zen 4 AVX-512 GEMM (cuts DDR5 weight reads by 4x!)
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_named(
         &self,
+        tensor_name: Option<&str>,
+        weight_byte_offset: u64,
         tier: PlacementTier,
         ggml_type: GgmlType,
         weight_bytes: &[u8],
         rows: usize,
         cols: usize,
-        inputs: &[Vec<f32>],
-    ) -> Vec<Vec<f32>> {
-        let m = inputs.len();
-        if m >= 16 && self.rocm.is_some() && ggml_type == GgmlType::F16 {
+        batch_size: usize,
+        x_flat: &[f32],
+        out_flat: &mut [f32],
+    ) {
+        if batch_size <= 1 {
+            if batch_size == 1 {
+                self.matvec_named(
+                    tensor_name,
+                    weight_byte_offset,
+                    tier,
+                    ggml_type,
+                    weight_bytes,
+                    rows,
+                    cols,
+                    x_flat,
+                    out_flat,
+                );
+            }
+            return;
+        }
+
+        // 1. Optional ROCm/HIP RDNA 3 WMMA path for large-batch F16 prefill
+        if batch_size >= 16 && self.rocm.is_some() && ggml_type == GgmlType::F16 {
             if let Some(rocm) = &self.rocm {
-                let mut a_f16 = Vec::with_capacity(m * cols);
-                for row in inputs {
-                    for &v in row {
-                        a_f16.push(half::f16::from_f32(v).to_bits());
-                    }
-                }
+                let a_f16: Vec<u16> = x_flat
+                    .iter()
+                    .map(|&v| half::f16::from_f32(v).to_bits())
+                    .collect();
                 let b_f16: Vec<u16> = weight_bytes
                     .chunks_exact(2)
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
-                let mut c_f32 = vec![0.0f32; m * rows];
-                if rocm.gemm_f16_prefill(&a_f16, &b_f16, &mut c_f32, m, rows, cols).is_ok() {
-                    return (0..m)
-                        .map(|i| c_f32[i * rows..(i + 1) * rows].to_vec())
-                        .collect();
+                if rocm
+                    .gemm_f16_prefill(&a_f16, &b_f16, out_flat, batch_size, rows, cols)
+                    .is_ok()
+                {
+                    return;
                 }
             }
         }
 
-        inputs
-            .iter()
-            .map(|x| {
-                let mut out = vec![0.0f32; rows];
-                self.matvec_tiered(tier, ggml_type, weight_bytes, rows, cols, x, &mut out);
-                out
-            })
-            .collect()
+        // 2. Vulkan RDNA 3 4-token-tiled GEMM with persistent VRAM weight binding
+        let gpu_eligible = matches!(tier, PlacementTier::VramResident | PlacementTier::VramHotExperts)
+            && matches!(ggml_type, GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K)
+            && rows >= 128
+            && cols >= 128;
+
+        if gpu_eligible {
+            if let Some(vk_mutex) = &self.vulkan {
+                if let Ok(mut vk) = vk_mutex.lock() {
+                    if vk
+                        .gemm_gpu_cached(
+                            tensor_name,
+                            weight_byte_offset,
+                            ggml_type,
+                            weight_bytes,
+                            rows,
+                            cols,
+                            batch_size,
+                            x_flat,
+                            out_flat,
+                        )
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 3. 4-way register-blocked Zen 4 AVX-512 GEMM
+        self.cpu
+            .gemm_batch(ggml_type, weight_bytes, rows, cols, batch_size, x_flat, out_flat);
     }
 }
